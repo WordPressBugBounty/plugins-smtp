@@ -1,0 +1,193 @@
+<?php
+/**
+ * Class WordPress\SMTP\Mailer
+ *
+ * @package smtp
+ */
+
+namespace WordPress\SMTP;
+
+/**
+ * Applies the configured provider and From settings to outgoing emails.
+ *
+ * Nothing is changed until the active provider is fully configured.
+ *
+ * @since 1.2.0
+ */
+class Mailer {
+
+	/**
+	 * Default number of seconds to wait for the SMTP server.
+	 *
+	 * PHPMailer waits 300 seconds by default, long enough for a request to hit a gateway timeout
+	 * when a firewall silently drops the connection.
+	 *
+	 * @since 1.2.0
+	 */
+	const DEFAULT_TIMEOUT = 15;
+
+	/**
+	 * Settings.
+	 *
+	 * @since 1.2.0
+	 * @var Settings
+	 */
+	private $settings;
+
+	/**
+	 * Provider registry.
+	 *
+	 * @since 1.2.0
+	 * @var Provider_Registry
+	 */
+	private $registry;
+
+	/**
+	 * Delivery tracker.
+	 *
+	 * @since 1.2.0
+	 * @var Delivery_Tracker
+	 */
+	private $tracker;
+
+	/**
+	 * Constructor.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param Settings          $settings Settings.
+	 * @param Provider_Registry $registry Provider registry.
+	 * @param Delivery_Tracker  $tracker  Delivery tracker.
+	 */
+	public function __construct( Settings $settings, Provider_Registry $registry, Delivery_Tracker $tracker ) {
+		$this->settings = $settings;
+		$this->registry = $registry;
+		$this->tracker  = $tracker;
+	}
+
+	/**
+	 * Registers the hooks.
+	 *
+	 * @since 1.2.0
+	 */
+	public function add_hooks() {
+		add_action( 'phpmailer_init', array( $this, 'configure' ) );
+		add_filter( 'wp_mail_from', array( $this, 'filter_from_email' ), PHP_INT_MAX );
+		add_filter( 'wp_mail_from_name', array( $this, 'filter_from_name' ), PHP_INT_MAX );
+	}
+
+	/**
+	 * Lets the active provider configure PHPMailer.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param \PHPMailer\PHPMailer\PHPMailer $phpmailer PHPMailer instance.
+	 */
+	public function configure( $phpmailer ) {
+		if ( ! $this->settings->is_configured() ) {
+			return;
+		}
+
+		$provider = $this->registry->get( $this->settings->get_provider_slug() );
+		if ( ! $provider ) {
+			return;
+		}
+
+		/**
+		 * Filters the number of seconds to wait for the SMTP server to connect and to answer each command.
+		 *
+		 * The provider can still set its own value when it configures PHPMailer.
+		 *
+		 * @since 1.2.0
+		 *
+		 * @param int    $timeout  Timeout in seconds. Default 15.
+		 * @param string $provider Slug of the active provider.
+		 */
+		$timeout = (int) apply_filters( 'smtp_timeout', self::DEFAULT_TIMEOUT, $this->settings->get_provider_slug() );
+
+		if ( $timeout > 0 ) {
+			// PHPMailer property names are not snake_case.
+			// phpcs:disable WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+			// Timeout only covers opening the connection. Each reply, starting with the greeting,
+			// is awaited for up to Timelimit seconds, 300 by default.
+			$phpmailer->Timeout = $timeout;
+
+			// wp_mail() loads the SMTP class together with PHPMailer.
+			if ( class_exists( '\\PHPMailer\\PHPMailer\\SMTP' ) ) {
+				$phpmailer->getSMTPInstance()->Timelimit = $timeout;
+			}
+			// phpcs:enable WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+		}
+
+		call_user_func( $provider['configure'], $phpmailer, $this->settings->get_provider_values() );
+
+		$this->tracker->remember( $phpmailer );
+	}
+
+	/**
+	 * Filters the From email address.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $email From email address.
+	 * @return string From email address.
+	 */
+	public function filter_from_email( $email ) {
+		if ( ! $this->settings->is_configured() ) {
+			return $email;
+		}
+
+		$from_email = (string) $this->settings->get( 'from_email' );
+		if ( '' === $from_email || ! is_email( $from_email ) ) {
+			return $email;
+		}
+
+		if ( $this->settings->get( 'force_from' ) || $this->get_default_from_email() === $email ) {
+			return $from_email;
+		}
+
+		return $email;
+	}
+
+	/**
+	 * Filters the From name.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @param string $name From name.
+	 * @return string From name.
+	 */
+	public function filter_from_name( $name ) {
+		if ( ! $this->settings->is_configured() ) {
+			return $name;
+		}
+
+		$from_name = (string) $this->settings->get( 'from_name' );
+		if ( '' === $from_name ) {
+			return $name;
+		}
+
+		if ( $this->settings->get( 'force_from' ) || 'WordPress' === $name ) {
+			return $from_name;
+		}
+
+		return $name;
+	}
+
+	/**
+	 * Returns the From email address WordPress uses when none is set.
+	 *
+	 * @since 1.2.0
+	 *
+	 * @return string Default From email address.
+	 */
+	private function get_default_from_email(): string {
+		$sitename = wp_parse_url( network_home_url(), PHP_URL_HOST );
+
+		if ( is_string( $sitename ) && 0 === strpos( $sitename, 'www.' ) ) {
+			$sitename = substr( $sitename, 4 );
+		}
+
+		return 'wordpress@' . $sitename;
+	}
+}

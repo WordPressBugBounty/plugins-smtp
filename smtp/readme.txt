@@ -1,58 +1,60 @@
 === SMTP ===
-Contributors: hel.io, klay
-Donate link: http://hel.io/donate/
-Tags: smtp, email, mail, wp_mail, mailer, phpmailer
-Requires at least: 3.0
-Tested up to: 3.3.2
-Stable tag: 1.1.2
 
-Allows you to configure and use a SMTP server (such as Gmail) for sending emails.
+Contributors:      wordpressdotorg
+Tested up to:      6.9
+Stable tag:        1.2.0
+Requires at least: 6.3
+Requires PHP:      7.4
+License:           GPLv2 or later
+License URI:       https://www.gnu.org/licenses/gpl-2.0.html
+Tags:              smtp, email, mail, wp_mail, log
+
+Send WordPress emails through an SMTP server, with an extensible provider API and a simple email log.
 
 == Description ==
 
-This plugin configures WordPress to use a SMTP server when sending emails instead of the default PHP `mail()` function.
+SMTP is a minimal, community-maintained plugin that sends the emails of your site through the SMTP server of your choice.
 
-It also creates a settings page where you can enter the SMTP server details and authenticatin credentials if needed.
+* **Simple settings:** host, port, encryption, authentication, From email and From name under _Tools > SMTP_.
+* **Constants support:** define `SMTP_HOST`, `SMTP_PORT`, `SMTP_ENCRYPTION`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_FROM_EMAIL` in `wp-config.php` to override the saved values. Recommended for production, so credentials stay out of the database.
+* **Email log:** every email sent with `wp_mail()` is logged with its recipient, subject, status and error. The message body and attachments are never stored. Entries are deleted after 30 days.
+* **Alerts:** get a Slack message when an email fails to send, so a broken mailer does not go unnoticed. Developers can add more channels.
+* **Test email:** send a test message to yourself and see the connection log and a hint on what to check if something goes wrong. Credentials are redacted.
+* **WP-CLI:** configure the plugin, send a test email and check the status from the command line.
+* **Extensible:** developers can add more providers. See the technical documentation on [GitHub](https://github.com/wordpress/smtp).
+
+The plugin does nothing until a host is configured, so activating it never breaks your site's email.
 
 == Installation ==
 
-1. Upload the plugin to the `/wp-contents/plugins/` folder.
-2. Activate the plugin from the 'Plugins' menu in WordPress.
-3. Configure the SMTP details from the 'SMTP' settings page
+1. Upload the plugin to the `/wp-content/plugins/` directory, or install it from the Plugins screen.
+2. Activate the plugin.
+3. Go to _Tools > SMTP_ and enter your SMTP server details.
+4. Use the _Test_ tab to send yourself an email.
 
 == Frequently Asked Questions ==
 
-= Will the plugin work with versions prior to 3.0? =
+= Where are my credentials stored? =
 
-I have not tested the plugin with a WordPress version lower than 3.0 so it might or it might not work. You can give it a try.
+Passwords can be defined with the `SMTP_PASSWORD` constant in `wp-config.php`. Otherwise they are stored in the database, in an option that is not loaded on every request.
 
-= I have a plugin that sends out emails but doesn't use SMTP. Why? =
+= I was using the previous SMTP plugin. Do I lose my settings? =
 
-Said plugin has to use the WordPress default `wp_mail()` function when sending emails in order for SMTP to work.
+No. When this version loads for the first time it imports your host, port, encryption, username and password, and keeps sending email as the first user of the site, like before. You will see a notice with a link to review the settings. If your server can no longer decrypt the old password, the notice asks you to enter it again. Your old settings are left untouched.
 
-= How do I set up the plugin to use the Gmail SMTP? =
+= Does it support providers that use an HTTP API instead of SMTP? =
 
-Use the following settings:
+Not yet. Providers can configure PHPMailer, which covers any service that offers SMTP.
 
-Host: smtp.gmail.com
-Port: 465
-Encryption: SSL
-Username: gmail address
-Password: gmail password
+== Contributing ==
 
-== Screenshots ==
-
-1. Screenshot of the SMTP settings page.
+SMTP is developed in the open. Bug reports, ideas and pull requests are welcome at [github.com/wordpress/smtp](https://github.com/wordpress/smtp).
 
 == Changelog ==
 
-= 1.1.2 =
-* Added internationalization support (thanks to [klay](http://wordpress.org/support/profile/klay))
-* Added Russian translation (thanks to [klay](http://wordpress.org/support/profile/klay))
+= 1.2.0 =
 
-= 1.1 =
-* The password field is of type password instead of text and does not display your saved password 
-* Now storing encrypted passwords in the database (Make sure you re-enter your password if you are updating)
-
-= 1.0 =
-* Initial release.
+* Initial release, maintained by the WordPress Plugins Team and the community.
+* Settings of the previous SMTP plugin are imported automatically.
+* Alerts tab: get notified on Slack when an email fails to send.
+* With authentication on, mail goes through SMTP only once a username and password are saved. Until then, the default mailer and From address are kept.
