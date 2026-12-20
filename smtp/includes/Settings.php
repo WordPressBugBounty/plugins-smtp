@@ -12,6 +12,10 @@ namespace WordPress\SMTP;
  *
  * Values defined through constants always win over saved values.
  *
+ * An instance reads either the settings of the default connection, or the ones of another connection
+ * when it is built with its ID. Constants only apply to the default connection, and the secrets of the
+ * other connections are stored under their own keys.
+ *
  * @since 1.2.0
  */
 class Settings {
@@ -22,6 +26,20 @@ class Settings {
 	 * @since 1.2.0
 	 */
 	const OPTION = 'smtp_settings';
+
+	/**
+	 * Name of the option that stores the version of the settings, set once they are upgraded.
+	 *
+	 * @since 1.3.0
+	 */
+	const VERSION_OPTION = 'smtp_settings_version';
+
+	/**
+	 * Version of the settings.
+	 *
+	 * @since 1.3.0
+	 */
+	const VERSION = '2';
 
 	/**
 	 * Provider registry.
@@ -40,16 +58,37 @@ class Settings {
 	private $credentials;
 
 	/**
+	 * ID of the connection these settings belong to, or an empty string for the default connection.
+	 *
+	 * @since 1.3.0
+	 * @var string
+	 */
+	private $connection;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.2.0
 	 *
 	 * @param Provider_Registry $registry    Provider registry.
 	 * @param Credentials       $credentials Credentials storage.
+	 * @param string            $connection  Optional. Connection ID. Default empty, the default connection.
 	 */
-	public function __construct( Provider_Registry $registry, Credentials $credentials ) {
+	public function __construct( Provider_Registry $registry, Credentials $credentials, string $connection = '' ) {
 		$this->registry    = $registry;
 		$this->credentials = $credentials;
+		$this->connection  = Connections::DEFAULT_ID === $connection ? '' : $connection;
+	}
+
+	/**
+	 * Returns the ID of the connection these settings belong to.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @return string Connection ID, `default` for the default connection.
+	 */
+	public function get_connection_id(): string {
+		return '' === $this->connection ? Connections::DEFAULT_ID : $this->connection;
 	}
 
 	/**
@@ -83,21 +122,63 @@ class Settings {
 			$slug = $this->get_provider_slug();
 		}
 
+		return array_merge( $this->get_provider_fields( $slug ), self::normalize_fields( $this->get_general_fields() ) );
+	}
+
+	/**
+	 * Returns the normalized fields of a provider, without the general fields.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string $slug Provider slug.
+	 * @return array[] Fields keyed by field key, empty for an unknown provider.
+	 */
+	public function get_provider_fields( string $slug ): array {
 		$provider = $this->registry->get( $slug );
-		$fields   = $provider ? $provider['fields'] : array();
 
-		$fields = array_merge( $fields, $this->get_general_fields() );
+		return self::normalize_fields( $provider ? $provider['fields'] : array() );
+	}
 
+	/**
+	 * Returns the resolved value of a field of any provider, also one that is not the active one.
+	 *
+	 * Values of another provider are not saved, so only constants and stored secrets are found.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string $key   Field key.
+	 * @param array  $field Normalized field.
+	 * @return string|int|bool Field value.
+	 */
+	public function get_field_value( string $key, array $field ) {
+		return $this->resolve( $key, $field );
+	}
+
+	/**
+	 * Fills the missing keys of field definitions.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param array $fields Fields keyed by field key.
+	 * @return array[] Normalized fields.
+	 */
+	private static function normalize_fields( array $fields ): array {
 		foreach ( $fields as $key => $field ) {
 			$fields[ $key ] = wp_parse_args(
 				is_array( $field ) ? $field : array(),
 				array(
-					'label'       => $key,
-					'type'        => 'text',
-					'default'     => '',
-					'options'     => array(),
-					'description' => '',
-					'constant'    => '',
+					'label'          => $key,
+					'type'           => 'text',
+					'default'        => '',
+					'options'        => array(),
+					'description'    => '',
+					'constant'       => '',
+					'max'            => 0,
+					'section'        => 'connection',
+					'parent'         => '',
+					'enabled_by'     => '',
+					'disabled_by'    => '',
+					'checkbox_label' => '',
 				)
 			);
 		}
@@ -185,15 +266,18 @@ class Settings {
 	 * @return bool True when locked by a constant.
 	 */
 	public function is_locked( array $field ): bool {
-		return '' !== $field['constant'] && defined( $field['constant'] );
+		// Constants configure the default connection only, they would override every other one.
+		return '' === $this->connection && '' !== $field['constant'] && defined( $field['constant'] );
 	}
 
 	/**
 	 * Sanitizes the submitted settings.
 	 *
 	 * Secrets are never written to the settings option, they go to the credentials storage.
+	 * A secret listed in `remove_secrets` is deleted when no new value is submitted.
 	 *
 	 * @since 1.2.0
+	 * @since 1.3.0 Accepts `remove_secrets`.
 	 *
 	 * @param mixed $input Submitted settings.
 	 * @return array Sanitized settings.
@@ -222,9 +306,11 @@ class Settings {
 					break;
 
 				case 'password':
-					// An empty submission keeps the current secret.
+					// An empty submission keeps the current secret, unless its removal was asked.
 					if ( is_string( $raw ) && '' !== $raw ) {
-						$this->credentials->set( $key, $raw );
+						$this->credentials->set( $this->get_secret_key( $key ), $raw );
+					} elseif ( ! empty( $input['remove_secrets'][ $key ] ) ) {
+						$this->credentials->delete( $this->get_secret_key( $key ) );
 					}
 					break;
 
@@ -233,8 +319,15 @@ class Settings {
 					break;
 
 				case 'number':
-					$number        = absint( $raw );
-					$clean[ $key ] = $number > 0 ? $number : $field['default'];
+					$number = absint( $raw );
+					$max    = (int) $field['max'];
+					$valid  = $number > 0 && ( $max <= 0 || $number <= $max );
+
+					$clean[ $key ] = $valid ? $number : $field['default'];
+
+					if ( ! $valid && null !== $raw && '' !== $raw ) {
+						$this->report_reset( $key, $field );
+					}
 					break;
 
 				case 'email':
@@ -256,8 +349,10 @@ class Settings {
 	 * merged over the current ones first. Locked fields and secrets that are not passed are left alone.
 	 *
 	 * @since 1.2.0
+	 * @since 1.3.0 Accepts `remove_secrets`.
 	 *
-	 * @param array $values Values to change, keyed by field key. May include `provider`.
+	 * @param array $values Values to change, keyed by field key. May include `provider` and
+	 *                      `remove_secrets`, see Settings::sanitize().
 	 */
 	public function update( array $values ) {
 		$slug = isset( $values['provider'] ) && is_string( $values['provider'] ) && null !== $this->registry->get( $values['provider'] )
@@ -272,7 +367,50 @@ class Settings {
 			}
 		}
 
-		update_option( self::OPTION, $this->sanitize( array_merge( $current, $values ) ) );
+		$this->store( $this->sanitize( array_merge( $current, $values ) ) );
+	}
+
+	/**
+	 * Splits the `force_from` setting of version 1.2 into `force_from_email` and `force_from_name`.
+	 *
+	 * Runs once. Sites installed before version 1.3.0 keep the Return-Path chosen by their server, also
+	 * when they are configured only with constants. Only new sites use the From email by default.
+	 *
+	 * Must run before `Log_Repository::maybe_upgrade()`, which creates the option that tells a new
+	 * site from an existing one.
+	 *
+	 * @since 1.3.0
+	 */
+	public function maybe_upgrade() {
+		if ( false !== get_option( self::VERSION_OPTION ) ) {
+			return;
+		}
+
+		$saved   = get_option( self::OPTION );
+		$options = is_array( $saved ) ? $saved : array();
+
+		// Version 1.2 always saved `force_from`, so settings without it were saved by a later version.
+		// Sites that use only constants saved no settings, but version 1.2 created their log table.
+		$existing = array_key_exists( 'force_from', $options )
+			|| ( false === $saved && false !== get_option( Log_Repository::DB_VERSION_OPTION ) );
+
+		if ( $existing ) {
+			$force = ! empty( $options['force_from'] );
+			unset( $options['force_from'] );
+
+			$options += array(
+				'force_from_email' => $force,
+				'force_from_name'  => $force,
+				'return_path'      => false,
+			);
+
+			// The new value always differs from the saved one, so false means the write failed: try again later.
+			if ( ! update_option( self::OPTION, $options ) ) {
+				return;
+			}
+		}
+
+		update_option( self::VERSION_OPTION, self::VERSION );
 	}
 
 	/**
@@ -295,7 +433,7 @@ class Settings {
 		}
 
 		if ( 'password' === $fields[ $key ]['type'] ) {
-			return '' !== $this->credentials->get( $key ) ? 'database' : 'default';
+			return '' !== $this->credentials->get( $this->get_secret_key( $key ) ) ? 'database' : 'default';
 		}
 
 		return array_key_exists( $key, $this->get_saved_options() ) ? 'database' : 'default';
@@ -309,24 +447,82 @@ class Settings {
 	 * @return array[] Fields keyed by field key.
 	 */
 	private function get_general_fields(): array {
-		return array(
-			'from_email' => array(
+		$fields = array(
+			'from_email'       => array(
 				'label'       => __( 'From email', 'smtp' ),
 				'type'        => 'email',
 				'constant'    => 'SMTP_FROM_EMAIL',
-				'description' => __( 'Leave empty to keep the address chosen by WordPress or other plugins.', 'smtp' ),
+				'section'     => 'sender',
+				'description' => sprintf(
+					/* translators: %s: default From email address of WordPress, for example wordpress@example.com */
+					__( 'Replaces the WordPress default address (%s). Leave empty to keep it.', 'smtp' ),
+					Mailer::get_default_from_email()
+				),
 			),
-			'from_name'  => array(
-				'label' => __( 'From name', 'smtp' ),
-				'type'  => 'text',
-			),
-			'force_from' => array(
-				'label'       => __( 'Force from', 'smtp' ),
+			'force_from_email' => array(
+				'label'       => __( 'Force From email', 'smtp' ),
 				'type'        => 'checkbox',
 				'default'     => false,
-				'description' => __( 'Always use the From email and name above, even when another plugin sets its own.', 'smtp' ),
+				'constant'    => 'SMTP_FORCE_FROM_EMAIL',
+				'parent'      => 'from_email',
+				'enabled_by'  => 'from_email',
+				'description' => __( 'Also replace addresses set by other plugins', 'smtp' ),
+			),
+			'from_name'        => array(
+				'label'       => __( 'From name', 'smtp' ),
+				'type'        => 'text',
+				'constant'    => 'SMTP_FROM_NAME',
+				'section'     => 'sender',
+				'description' => __( 'Replaces the default name "WordPress".', 'smtp' ),
+			),
+			'force_from_name'  => array(
+				'label'       => __( 'Force From name', 'smtp' ),
+				'type'        => 'checkbox',
+				'default'     => false,
+				'constant'    => 'SMTP_FORCE_FROM_NAME',
+				'parent'      => 'from_name',
+				'enabled_by'  => 'from_name',
+				'description' => __( 'Also replace names set by other plugins', 'smtp' ),
+			),
+			'reply_to'         => array(
+				'label'       => __( 'Reply-To', 'smtp' ),
+				'type'        => 'email',
+				'constant'    => 'SMTP_REPLY_TO',
+				'section'     => 'replies',
+				'description' => __( 'Used when an email has no Reply-To of its own. Leave empty to add none.', 'smtp' ),
+			),
+			'force_reply_to'   => array(
+				'label'       => __( 'Force Reply-To', 'smtp' ),
+				'type'        => 'checkbox',
+				'default'     => false,
+				'constant'    => 'SMTP_FORCE_REPLY_TO',
+				'parent'      => 'reply_to',
+				'enabled_by'  => 'reply_to',
+				'description' => __( 'Also replace Reply-To addresses set by other plugins', 'smtp' ),
+			),
+			'reply_to_sender'  => array(
+				'label'       => __( 'Keep the sender as Reply-To', 'smtp' ),
+				'type'        => 'checkbox',
+				'default'     => false,
+				'constant'    => 'SMTP_REPLY_TO_SENDER',
+				'parent'      => 'reply_to',
+				// A forced Reply-To always wins, so the original sender would never be used.
+				'enabled_by'  => 'force_from_email',
+				'disabled_by' => 'force_reply_to',
+				'description' => __( 'When the From email is replaced, reply to the original sender instead', 'smtp' ),
+			),
+			'return_path'      => array(
+				'label'          => __( 'Return-Path', 'smtp' ),
+				'type'           => 'checkbox',
+				'default'        => true,
+				'constant'       => 'SMTP_RETURN_PATH',
+				'section'        => 'replies',
+				'checkbox_label' => __( "Use each email's From address as Return-Path", 'smtp' ),
+				'description'    => __( 'Bounces go to it and SPF checks match its domain.', 'smtp' ),
 			),
 		);
+
+		return array_merge( $fields, Rate_Limits::get_override_fields() );
 	}
 
 	/**
@@ -344,7 +540,7 @@ class Settings {
 		}
 
 		if ( 'password' === $field['type'] ) {
-			return $this->credentials->get( $key );
+			return $this->credentials->get( $this->get_secret_key( $key ) );
 		}
 
 		$options = $this->get_saved_options();
@@ -376,6 +572,38 @@ class Settings {
 	}
 
 	/**
+	 * Tells the admin that an invalid number was replaced by its default.
+	 *
+	 * The settings screen shows it after saving. Settings::sanitize() can run twice when the option
+	 * is first created, so the same message is only added once.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string $key   Field key.
+	 * @param array  $field Normalized field.
+	 */
+	private function report_reset( string $key, array $field ) {
+		if ( ! function_exists( 'add_settings_error' ) ) {
+			return;
+		}
+
+		$code = 'smtp_invalid_' . $key;
+		foreach ( get_settings_errors( self::OPTION ) as $error ) {
+			if ( $code === $error['code'] ) {
+				return;
+			}
+		}
+
+		$message = (int) $field['max'] > 0
+			/* translators: 1: field label, 2: highest allowed number, 3: default value */
+			? sprintf( __( '%1$s must be a number between 1 and %2$d, so it was reset to %3$s.', 'smtp' ), $field['label'], (int) $field['max'], (string) $field['default'] )
+			/* translators: 1: field label, 2: default value */
+			: sprintf( __( '%1$s must be a positive number, so it was reset to %2$s.', 'smtp' ), $field['label'], (string) $field['default'] );
+
+		add_settings_error( self::OPTION, $code, $message );
+	}
+
+	/**
 	 * Returns the saved settings option.
 	 *
 	 * @since 1.2.0
@@ -383,8 +611,40 @@ class Settings {
 	 * @return array Saved settings.
 	 */
 	private function get_saved_options(): array {
+		if ( '' !== $this->connection ) {
+			return Connections::get_stored_settings( $this->connection );
+		}
+
 		$options = get_option( self::OPTION, array() );
 
 		return is_array( $options ) ? $options : array();
+	}
+
+	/**
+	 * Saves sanitized settings.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param array $clean Sanitized settings.
+	 */
+	private function store( array $clean ) {
+		if ( '' !== $this->connection ) {
+			Connections::store_settings( $this->connection, $clean );
+			return;
+		}
+
+		update_option( self::OPTION, $clean );
+	}
+
+	/**
+	 * Returns the key a secret is stored under.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string $key Field key.
+	 * @return string Secret key.
+	 */
+	private function get_secret_key( string $key ): string {
+		return '' === $this->connection ? $key : Connections::get_secret_prefix( $this->connection ) . $key;
 	}
 }

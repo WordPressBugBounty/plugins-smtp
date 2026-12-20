@@ -71,14 +71,60 @@ class Delivery_Tracker {
 	private $state = null;
 
 	/**
+	 * Settings of the connection the current email is sent through, or null for the default connection.
+	 *
+	 * @since 1.3.0
+	 * @var Settings|null
+	 */
+	private $connection_settings = null;
+
+	/**
+	 * State of the emails being finished, innermost last, while their `wp_mail_succeeded` or
+	 * `wp_mail_failed` listeners run.
+	 *
+	 * @since 1.3.0
+	 * @var array[]
+	 */
+	private $finishing = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param Settings $settings Settings.
+	 * @param Settings $settings Settings of the default connection.
 	 */
 	public function __construct( Settings $settings ) {
 		$this->settings = $settings;
+	}
+
+	/**
+	 * Sets the connection the current email is sent through.
+	 *
+	 * It runs when an email starts, so it also forgets what the tracker knew about the previous email.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string   $id       Connection ID.
+	 * @param Settings $settings Settings of the connection.
+	 */
+	public function set_connection( string $id, Settings $settings ) {
+		// A listener that threw skips reset(), so the state of its email, or a stale one restored from
+		// the stack, must not be read for this one. The state of an outer email is safe in the stack.
+		$this->snapshot            = null;
+		$this->state               = null;
+		$this->connection_settings = Connections::DEFAULT_ID === $id ? null : $settings;
+	}
+
+	/**
+	 * Returns the ID of the connection the current email is sent through.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @return string Connection ID, `default` for the default connection.
+	 */
+	public function get_connection_id(): string {
+		return $this->get_settings()->get_connection_id();
 	}
 
 	/**
@@ -88,6 +134,8 @@ class Delivery_Tracker {
 	 */
 	public function add_hooks() {
 		add_action( 'phpmailer_init', array( $this, 'inspect' ), PHP_INT_MAX );
+		add_action( 'wp_mail_succeeded', array( $this, 'keep' ), PHP_INT_MIN );
+		add_action( 'wp_mail_failed', array( $this, 'keep' ), PHP_INT_MIN );
 		add_action( 'wp_mail_succeeded', array( $this, 'reset' ), PHP_INT_MAX );
 		add_action( 'wp_mail_failed', array( $this, 'reset' ), PHP_INT_MAX );
 	}
@@ -97,7 +145,8 @@ class Delivery_Tracker {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param \PHPMailer\PHPMailer\PHPMailer $phpmailer PHPMailer instance.
+	 * @param \PHPMailer\PHPMailer\PHPMailer|null $phpmailer PHPMailer instance. Null when another plugin sends the
+	 *                                                       email: the snapshot is empty and never matches the real instance.
 	 */
 	public function remember( $phpmailer ) {
 		$this->snapshot = $this->take_snapshot( $phpmailer );
@@ -121,13 +170,29 @@ class Delivery_Tracker {
 	}
 
 	/**
+	 * Keeps the state of the email being finished, before its listeners run.
+	 *
+	 * A listener can send another email, which replaces the state. It is restored once that email
+	 * finished, so the current one is still logged with the provider and connection that delivered it.
+	 *
+	 * @since 1.3.0
+	 */
+	public function keep() {
+		$this->finishing[] = array( $this->snapshot, $this->state, $this->connection_settings );
+	}
+
+	/**
 	 * Forgets the current email, once it was logged.
+	 *
+	 * When the email was sent by a listener of another email, the state of that one comes back.
 	 *
 	 * @since 1.2.0
 	 */
 	public function reset() {
-		$this->snapshot = null;
-		$this->state    = null;
+		array_pop( $this->finishing );
+		$outer = end( $this->finishing );
+
+		list( $this->snapshot, $this->state, $this->connection_settings ) = false === $outer ? array( null, null, null ) : $outer;
 	}
 
 	/**
@@ -138,11 +203,11 @@ class Delivery_Tracker {
 	 * @return string Slug of the active provider, `default` for the WordPress mailer or `other` for another plugin.
 	 */
 	public function get_provider(): string {
-		$configured = $this->settings->is_configured();
+		$configured = $this->get_settings()->is_configured();
 
 		if ( 'handled' === $this->state ) {
 			// A replaced wp_mail(), like the one in FluentSMTP, can change PHPMailer after phpmailer_init.
-			return '' === $this->get_wp_mail_owner() ? $this->settings->get_provider_slug() : self::PROVIDER_OTHER;
+			return '' === $this->get_wp_mail_owner() ? $this->get_settings()->get_provider_slug() : self::PROVIDER_OTHER;
 		}
 
 		if ( null !== $this->state ) {
@@ -155,7 +220,7 @@ class Delivery_Tracker {
 			return self::PROVIDER_OTHER;
 		}
 
-		return $configured ? $this->settings->get_provider_slug() : self::PROVIDER_DEFAULT;
+		return $configured ? $this->get_settings()->get_provider_slug() : self::PROVIDER_DEFAULT;
 	}
 
 	/**
@@ -167,6 +232,17 @@ class Delivery_Tracker {
 	 */
 	public function get_wp_mail_owner(): string {
 		return $this->get_function_owner( 'wp_mail' );
+	}
+
+	/**
+	 * Returns the settings of the connection the current email is sent through.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @return Settings Settings.
+	 */
+	private function get_settings(): Settings {
+		return $this->connection_settings ?? $this->settings;
 	}
 
 	/**

@@ -9,7 +9,7 @@ namespace WordPress\SMTP;
 
 // The email log lives in its own table, so direct queries are expected here. The table name is
 // built from the trusted `$wpdb->prefix` and every dynamic value goes through `$wpdb->prepare()`.
-// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
 /**
  * Stores and queries the email log.
@@ -23,7 +23,7 @@ class Log_Repository {
 	 *
 	 * @since 1.2.0
 	 */
-	const DB_VERSION = '1';
+	const DB_VERSION = '2';
 
 	/**
 	 * Name of the option that stores the installed schema version.
@@ -31,6 +31,21 @@ class Log_Repository {
 	 * @since 1.2.0
 	 */
 	const DB_VERSION_OPTION = 'smtp_db_version';
+
+	/**
+	 * Name of the transient that stops several requests from creating the table at once, and
+	 * delays the next attempt after a failure.
+	 *
+	 * @since 1.3.0
+	 */
+	const UPGRADE_LOCK = 'smtp_db_upgrade_lock';
+
+	/**
+	 * Number of entries deleted per query by the purge.
+	 *
+	 * @since 1.3.0
+	 */
+	const PURGE_BATCH_SIZE = 1000;
 
 	/**
 	 * Returns the full table name.
@@ -55,6 +70,12 @@ class Log_Repository {
 			return;
 		}
 
+		// Right after an update many requests arrive at once, and only one of them needs to run dbDelta.
+		if ( get_transient( self::UPGRADE_LOCK ) ) {
+			return;
+		}
+		set_transient( self::UPGRADE_LOCK, '1', MINUTE_IN_SECONDS );
+
 		global $wpdb;
 
 		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
@@ -71,13 +92,24 @@ class Log_Repository {
 				status varchar(10) NOT NULL,
 				error text NOT NULL,
 				provider varchar(50) NOT NULL,
+				connection_id varchar(50) NOT NULL DEFAULT '',
 				PRIMARY KEY  (id),
 				KEY status (status),
 				KEY created_at (created_at)
 			) {$charset};"
 		);
 
+		// Without the table (for example when the database user cannot create tables), the version is
+		// not saved, so the table is created later. The lock keeps that to one attempt an hour instead
+		// of one per request.
+		if ( ! $this->table_exists() ) {
+			set_transient( self::UPGRADE_LOCK, '1', HOUR_IN_SECONDS );
+
+			return;
+		}
+
 		update_option( self::DB_VERSION_OPTION, self::DB_VERSION );
+		delete_transient( self::UPGRADE_LOCK );
 	}
 
 	/**
@@ -85,23 +117,77 @@ class Log_Repository {
 	 *
 	 * @since 1.2.0
 	 *
-	 * @param array $entry Entry with `recipient`, `subject`, `status`, `error` and `provider`.
+	 * @param array $entry Entry with `recipient`, `subject`, `status`, `error`, `provider` and, optionally, `connection_id`.
 	 */
 	public function insert( array $entry ) {
+		// Email sent before init, for example on plugins_loaded, arrives before the table is created.
+		// Once the table exists this only reads an autoloaded option.
+		$this->maybe_upgrade();
+
+		$row = array(
+			'created_at'    => current_time( 'mysql', true ),
+			'recipient'     => $entry['recipient'],
+			'subject'       => $entry['subject'],
+			'status'        => $entry['status'],
+			'error'         => $entry['error'],
+			'provider'      => $entry['provider'],
+			'connection_id' => $entry['connection_id'] ?? '',
+		);
+
+		if ( false !== $this->insert_row( $row ) ) {
+			return;
+		}
+
+		if ( $this->table_exists() ) {
+			// The table can still have the version 1 schema while another request upgrades it, and
+			// it has no `connection_id` column yet. The entry is kept without it instead of lost.
+			unset( $row['connection_id'] );
+			$this->insert_row( $row );
+
+			return;
+		}
+
+		// The table was removed after it was created, so it is created again, once.
+		delete_option( self::DB_VERSION_OPTION );
+		$this->maybe_upgrade();
+
+		if ( $this->table_exists() ) {
+			$this->insert_row( $row );
+		}
+	}
+
+	/**
+	 * Inserts a row of the log table.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param array $row Column values, all strings.
+	 * @return int|false Number of rows inserted, or false on error.
+	 */
+	private function insert_row( array $row ) {
 		global $wpdb;
 
-		$wpdb->insert(
-			$this->get_table_name(),
-			array(
-				'created_at' => current_time( 'mysql', true ),
-				'recipient'  => $entry['recipient'],
-				'subject'    => $entry['subject'],
-				'status'     => $entry['status'],
-				'error'      => $entry['error'],
-				'provider'   => $entry['provider'],
-			),
-			array( '%s', '%s', '%s', '%s', '%s', '%s' )
-		);
+		return $wpdb->insert( $this->get_table_name(), $row, array_fill( 0, count( $row ), '%s' ) );
+	}
+
+	/**
+	 * Returns whether the log table exists.
+	 *
+	 * Uses SHOW COLUMNS instead of SHOW TABLES, which does not list temporary tables.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @return bool Whether the table exists.
+	 */
+	private function table_exists(): bool {
+		global $wpdb;
+
+		$table    = $this->get_table_name();
+		$suppress = $wpdb->suppress_errors( true );
+		$columns  = $wpdb->get_results( "SHOW COLUMNS FROM {$table}" );
+		$wpdb->suppress_errors( $suppress );
+
+		return ! empty( $columns );
 	}
 
 	/**
@@ -248,17 +334,64 @@ class Log_Repository {
 	/**
 	 * Deletes entries older than the given number of days.
 	 *
+	 * Entries are deleted in batches: on a large log one query could lock the table for a long time,
+	 * or time out and delete nothing. Each batch is kept even if a later one fails.
+	 *
 	 * @since 1.2.0
+	 * @since 1.3.0 Deletes in batches and returns the number of deleted entries.
 	 *
 	 * @param int $days Number of days to keep.
+	 * @return int|false Number of deleted entries, or false when a query failed.
 	 */
 	public function purge( int $days ) {
 		global $wpdb;
 
 		$cutoff = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
-		$table  = $this->get_table_name();
 
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE created_at < %s", $cutoff ) );
+		return $this->delete_in_batches( $wpdb->prepare( 'created_at < %s', $cutoff ), 'created_at, id' );
+	}
+
+	/**
+	 * Deletes every entry.
+	 *
+	 * Uses the same batches as the purge, instead of a `TRUNCATE` or one unbounded `DELETE`.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @return int|false Number of deleted entries, or false when a query failed.
+	 */
+	public function clear() {
+		return $this->delete_in_batches( '1=1', 'id' );
+	}
+
+	/**
+	 * Deletes the entries that match a condition, one batch at a time.
+	 *
+	 * @since 1.3.0
+	 *
+	 * @param string $where Prepared SQL condition.
+	 * @param string $order Columns to order by. A fixed order keeps the batches safe under statement based replication.
+	 * @return int|false Number of deleted entries, or false when a query failed.
+	 */
+	private function delete_in_batches( string $where, string $order ) {
+		global $wpdb;
+
+		$table   = $this->get_table_name();
+		$deleted = 0;
+
+		do {
+			// The condition is prepared by the caller and the order is a fixed string.
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$count = $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE {$where} ORDER BY {$order} LIMIT %d", self::PURGE_BATCH_SIZE ) );
+
+			if ( false === $count ) {
+				return false;
+			}
+
+			$deleted += $count;
+		} while ( self::PURGE_BATCH_SIZE === $count );
+
+		return $deleted;
 	}
 
 	/**

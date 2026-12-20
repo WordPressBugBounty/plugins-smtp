@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'wordpress/smtp',
-        'pretty_version' => '1.2.0',
-        'version' => '1.2.0.0',
-        'reference' => '4d6ce71dcbd93cf71c97b2f6fed7fde781011166',
+        'pretty_version' => '1.3.0',
+        'version' => '1.3.0.0',
+        'reference' => '507ad526a0bb30c422838d8dde2fc5f0923e2cc9',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -11,9 +11,9 @@
     ),
     'versions' => array(
         'wordpress/smtp' => array(
-            'pretty_version' => '1.2.0',
-            'version' => '1.2.0.0',
-            'reference' => '4d6ce71dcbd93cf71c97b2f6fed7fde781011166',
+            'pretty_version' => '1.3.0',
+            'version' => '1.3.0.0',
+            'reference' => '507ad526a0bb30c422838d8dde2fc5f0923e2cc9',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),
